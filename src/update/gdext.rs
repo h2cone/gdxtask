@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use std::fs;
 
 const GODOT_TABLE: &[&str] = &["dependencies", "godot"];
+pub const DEFAULT_USER_AGENT: &str = "gdxtask";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -19,8 +20,9 @@ pub struct UpdateGdextArgs {
     pub dry_run: bool,
     #[cfg_attr(feature = "cli", arg(long))]
     pub skip_lockfile: bool,
-    #[cfg_attr(feature = "cli", arg(long, default_value = "gdxtask"))]
-    pub user_agent: String,
+    /// HTTP User-Agent header. Defaults to `"gdxtask"` unless overridden by the caller or CLI.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub user_agent: Option<String>,
 }
 
 impl Default for UpdateGdextArgs {
@@ -30,8 +32,25 @@ impl Default for UpdateGdextArgs {
             branch: "master".to_owned(),
             dry_run: false,
             skip_lockfile: false,
-            user_agent: "gdxtask".to_owned(),
+            user_agent: None,
         }
+    }
+}
+
+impl UpdateGdextArgs {
+    /// Fill `user_agent` with a project-specific default when omitted on the CLI.
+    pub fn with_default_user_agent(mut self, default_user_agent: impl Into<String>) -> Self {
+        if self.user_agent.is_none() {
+            self.user_agent = Some(default_user_agent.into());
+        }
+        self
+    }
+
+    pub fn resolved_user_agent(&self) -> &str {
+        self.user_agent
+            .as_deref()
+            .filter(|ua| !ua.is_empty())
+            .unwrap_or(DEFAULT_USER_AGENT)
     }
 }
 
@@ -39,9 +58,10 @@ pub fn execute(paths: &ProjectPaths, args: UpdateGdextArgs) -> Result<()> {
     let cargo_toml_path = paths.rust_dir.join("Cargo.toml");
     let original = fs::read_to_string(&cargo_toml_path)
         .with_context(|| format!("failed to read {}", cargo_toml_path.display()))?;
-    let spec = godot_spec(args.user_agent.clone());
+    let user_agent = args.resolved_user_agent().to_owned();
+    let spec = godot_spec(user_agent.clone());
     let current = git_dep::read_rev(&original, &spec)?;
-    let latest = git_dep::fetch_latest_rev(&args.repo_url, &args.branch, &args.user_agent)?;
+    let latest = git_dep::fetch_latest_rev(&args.repo_url, &args.branch, &user_agent)?;
 
     if current.as_deref() == Some(latest.as_str()) {
         println!("godot-rust is already at {latest}");
@@ -60,7 +80,7 @@ pub fn execute(paths: &ProjectPaths, args: UpdateGdextArgs) -> Result<()> {
 
     if !args.skip_lockfile {
         crate::process::run(
-            "cargo",
+            crate::process::cargo_program(),
             &paths.rust_dir,
             &[
                 "update".into(),

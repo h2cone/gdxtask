@@ -1,6 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use gdxtask::{addons, export, paths, run, update};
+use gdxtask::{addons, bindings, export, paths, run, update};
+
+const USER_AGENT: &str = "my-game-xtask";
+const PRODUCT_NAME: &str = "my-game";
 
 #[derive(Debug, Parser)]
 #[command(name = "xtask", about = "Project workflow tasks")]
@@ -13,6 +16,7 @@ struct Cli {
 enum Command {
     Run(run::RunArgs),
     Export(export::ExportArgs),
+    Bindings(bindings::BindingsArgs),
     UpdateGdext(update::gdext::UpdateGdextArgs),
     UpdateGodotAddons(UpdateGodotAddonsCommand),
 }
@@ -31,15 +35,25 @@ fn main() -> Result<()> {
 
     match cli.command {
         Command::Run(args) => run::execute(&paths, args),
-        Command::Export(args) => export::execute(&paths, args),
-        Command::UpdateGdext(args) => update::gdext::execute(&paths, args),
+        Command::Export(args) => {
+            export::execute(&paths, args.with_default_product_name(PRODUCT_NAME))
+        }
+        Command::Bindings(args) => bindings::execute(&paths, args),
+        Command::UpdateGdext(args) => {
+            update::gdext::execute(&paths, args.with_default_user_agent(USER_AGENT))
+        }
         Command::UpdateGodotAddons(command) => {
             let selection = if command.addon.eq_ignore_ascii_case("all") {
                 addons::AddonSelection::All
             } else {
                 addons::AddonSelection::One(&command.addon)
             };
-            addons::execute(&paths, MY_ADDONS, selection, command.args)
+            addons::execute(
+                &paths,
+                MY_ADDONS,
+                selection,
+                command.args.with_default_user_agent(USER_AGENT),
+            )
         }
     }
 }

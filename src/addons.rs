@@ -37,7 +37,9 @@ pub enum AddonSelection<'a> {
     One(&'a str),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+pub const DEFAULT_USER_AGENT: &str = "gdxtask";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct UpdateGodotAddonsArgs {
     /// Pin to a specific git ref (tag or branch). Single-addon only.
@@ -45,17 +47,25 @@ pub struct UpdateGodotAddonsArgs {
     pub ref_name: Option<String>,
     #[cfg_attr(feature = "cli", arg(long))]
     pub dry_run: bool,
-    #[cfg_attr(feature = "cli", arg(long, default_value = "gdxtask"))]
-    pub user_agent: String,
+    /// HTTP User-Agent header. Defaults to `"gdxtask"` unless overridden by the caller or CLI.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub user_agent: Option<String>,
 }
 
-impl Default for UpdateGodotAddonsArgs {
-    fn default() -> Self {
-        Self {
-            ref_name: None,
-            dry_run: false,
-            user_agent: "gdxtask".to_owned(),
+impl UpdateGodotAddonsArgs {
+    /// Fill `user_agent` with a project-specific default when omitted on the CLI.
+    pub fn with_default_user_agent(mut self, default_user_agent: impl Into<String>) -> Self {
+        if self.user_agent.is_none() {
+            self.user_agent = Some(default_user_agent.into());
         }
+        self
+    }
+
+    pub fn resolved_user_agent(&self) -> &str {
+        self.user_agent
+            .as_deref()
+            .filter(|ua| !ua.is_empty())
+            .unwrap_or(DEFAULT_USER_AGENT)
     }
 }
 
@@ -76,13 +86,14 @@ pub fn execute(
         anyhow::bail!("--ref can only be used with one selected addon");
     }
 
+    let user_agent = args.resolved_user_agent();
     for addon in addons {
         update_addon(
             paths,
             addon,
             args.ref_name.as_deref(),
             args.dry_run,
-            &args.user_agent,
+            user_agent,
         )?;
     }
 

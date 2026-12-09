@@ -31,3 +31,6 @@ pub mod files;
 
 #[cfg(feature = "isolation")]
 pub mod isolation;
+
+#[cfg(feature = "bindings")]
+pub mod bindings;

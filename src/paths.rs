@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// Conventional project layout under a repository root.
@@ -130,6 +130,68 @@ fn require_dir(path: &Path) -> Result<()> {
     }
 }
 
+/// Normalize a path to a lexically clean absolute path without touching the filesystem.
+pub fn lexical_absolute(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("failed to read current directory")?
+            .join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                clean.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                ensure!(
+                    clean.pop(),
+                    "path escapes filesystem root: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(clean)
+}
+
+/// Ensure `candidate` resolves strictly inside `base` (rejecting `base` itself and `..` escapes).
+pub fn ensure_within(base: &Path, candidate: &Path) -> Result<()> {
+    let base = lexical_absolute(base)?;
+    let candidate = lexical_absolute(candidate)?;
+    ensure!(
+        candidate.starts_with(&base) && candidate != base,
+        "path {} escapes verified root {}",
+        candidate.display(),
+        base.display()
+    );
+    Ok(())
+}
+
+/// Convert a path to an absolute forward-slash string suitable for Godot CLI arguments,
+/// stripping Windows extended-length (`\\?\` / `\\?\UNC\`) prefixes.
+pub fn absolute_forward_slashes(path: &Path) -> String {
+    let normalized = lexical_absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    strip_windows_verbatim_prefix(&normalized)
+}
+
+fn strip_windows_verbatim_prefix(normalized: &str) -> String {
+    if let Some(path) = normalized.strip_prefix("//?/UNC/") {
+        format!("//{path}")
+    } else {
+        normalized
+            .strip_prefix("//?/")
+            .unwrap_or(normalized)
+            .to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +234,31 @@ mod tests {
                     ..Validate::default()
                 })
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn ensure_within_rejects_root_and_parent_escape() {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().join("workspace");
+        assert!(ensure_within(&base, &base.join("child/file.txt")).is_ok());
+        assert!(ensure_within(&base, &base).is_err());
+        assert!(ensure_within(&base, &base.join("../outside")).is_err());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_for_cli_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix("//?/C:/repo/file"),
+            "C:/repo/file"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("//?/UNC/server/share/file"),
+            "//server/share/file"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/usr/local/file"),
+            "/usr/local/file"
         );
     }
 }

@@ -7,6 +7,8 @@ use crate::{
 use anyhow::{Context, Result};
 use std::{fs, path::PathBuf};
 
+pub const DEFAULT_PRODUCT_NAME: &str = "game";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct ExportArgs {
@@ -20,12 +22,31 @@ pub struct ExportArgs {
     pub godot_exe: String,
     #[cfg_attr(feature = "cli", arg(long, default_value = "Windows Desktop"))]
     pub preset_name: String,
-    #[cfg_attr(feature = "cli", arg(long, default_value = "game"))]
-    pub product_name: String,
+    /// Exported product stem. Defaults to `"game"` unless overridden by the caller or CLI.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub product_name: Option<String>,
     #[cfg_attr(feature = "cli", arg(long))]
     pub force_create_export_preset: bool,
     #[cfg_attr(feature = "cli", arg(long))]
     pub skip_debug_build: bool,
+}
+
+impl ExportArgs {
+    /// Fill `product_name` with a project-specific default when omitted on the CLI.
+    pub fn with_default_product_name(mut self, default_name: impl Into<String>) -> Self {
+        if self.product_name.is_none() {
+            self.product_name = Some(default_name.into());
+        }
+        self
+    }
+
+    /// Resolve the effective product name, falling back to `DEFAULT_PRODUCT_NAME`.
+    pub fn resolved_product_name(&self) -> &str {
+        self.product_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_PRODUCT_NAME)
+    }
 }
 
 pub fn export_output_path(
@@ -86,7 +107,7 @@ pub fn ensure_export_preset(
 
 pub fn execute(paths: &ProjectPaths, args: ExportArgs) -> Result<()> {
     for cargo_args in rust_build_args(args.skip_debug_build) {
-        process::run("cargo", &paths.rust_dir, &cargo_args)?;
+        process::run(process::cargo_program(), &paths.rust_dir, &cargo_args)?;
     }
 
     fs::create_dir_all(&paths.export_dir)
@@ -100,7 +121,8 @@ pub fn execute(paths: &ProjectPaths, args: ExportArgs) -> Result<()> {
     godot::normalize_extension_list(&paths.godot_dir)?;
 
     let godot_exe = godot::resolve_godot_executable(&args.godot_exe)?;
-    let output = export_output_path(paths, args.target, &args.product_name);
+    let product_name = args.resolved_product_name().to_owned();
+    let output = export_output_path(paths, args.target, &product_name);
     process::run(
         Program::new(godot_exe),
         &paths.root,
@@ -174,5 +196,35 @@ mod tests {
         let content = fs::read_to_string(temp.path().join("godot/export_presets.cfg")).unwrap();
         assert!(content.contains("name=\"macOS\""));
         assert!(content.contains("platform=\"macOS\""));
+    }
+
+    #[test]
+    fn default_product_name_is_overridable_without_clobbering_explicit_cli_value() {
+        let omitted = ExportArgs {
+            target: ExportTarget::Windows,
+            godot_exe: String::new(),
+            preset_name: "Windows Desktop".into(),
+            product_name: None,
+            force_create_export_preset: false,
+            skip_debug_build: false,
+        };
+        assert_eq!(omitted.resolved_product_name(), DEFAULT_PRODUCT_NAME);
+        assert_eq!(
+            omitted
+                .clone()
+                .with_default_product_name("sokoformer")
+                .resolved_product_name(),
+            "sokoformer"
+        );
+        let explicit = ExportArgs {
+            product_name: Some("custom".into()),
+            ..omitted
+        };
+        assert_eq!(
+            explicit
+                .with_default_product_name("sokoformer")
+                .resolved_product_name(),
+            "custom"
+        );
     }
 }

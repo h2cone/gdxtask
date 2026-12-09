@@ -1,8 +1,13 @@
 mod output;
 mod script;
+mod worker;
 
 pub use output::OutputPolicy;
-pub use script::{ScriptOptions, run_script, script_command};
+pub use script::{
+    ScriptOptions, editor_import_command, run_editor_import, run_editor_import_logged, run_script,
+    run_script_logged, script_command,
+};
+pub use worker::{ScriptWorker, WorkerRequest};
 
 use anyhow::{Context, Result};
 use std::{
@@ -57,6 +62,14 @@ pub fn import_needed(godot_dir: &Path) -> bool {
         Ok(mut entries) => entries.next().is_none(),
         Err(_) => true,
     }
+}
+
+/// Return true when `.godot/imported` is populated and Godot's class/UID caches exist.
+pub fn import_cache_ready(godot_dir: &Path) -> bool {
+    let cache = godot_dir.join(".godot");
+    !import_needed(godot_dir)
+        && cache.join("global_script_class_cache.cfg").is_file()
+        && cache.join("uid_cache.bin").is_file()
 }
 
 /// Resolve an explicitly requested executable. An empty string selects the
@@ -237,6 +250,10 @@ mod tests {
         assert!(import_needed(temp.path()));
         fs::write(temp.path().join(".godot/imported/asset.import"), "").unwrap();
         assert!(!import_needed(temp.path()));
+        assert!(!import_cache_ready(temp.path()));
+        fs::write(temp.path().join(".godot/global_script_class_cache.cfg"), "").unwrap();
+        fs::write(temp.path().join(".godot/uid_cache.bin"), "").unwrap();
+        assert!(import_cache_ready(temp.path()));
     }
 
     #[cfg(windows)]

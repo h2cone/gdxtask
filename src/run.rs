@@ -52,10 +52,24 @@ pub fn godot_launch_args(godot_dir: &Path, args: &RunArgs) -> Vec<String> {
     launch
 }
 
-pub fn execute(paths: &ProjectPaths, args: RunArgs) -> Result<()> {
-    for cargo_args in rust_build_args(args.build) {
-        process::run("cargo", &paths.rust_dir, &cargo_args)?;
+/// Build the Rust GDExtension crate according to `build` using the active Cargo binary.
+pub fn build_rust(paths: &ProjectPaths, build: BuildMode) -> Result<()> {
+    for cargo_args in rust_build_args(build) {
+        process::run(process::cargo_program(), &paths.rust_dir, &cargo_args)?;
     }
+    Ok(())
+}
+
+/// Append a project-level Godot user argument after `--`, inserting `--` once if absent.
+pub fn push_user_arg(godot_args: &mut Vec<String>, argument: impl Into<String>) {
+    if !godot_args.iter().any(|arg| arg == "--") {
+        godot_args.push("--".to_owned());
+    }
+    godot_args.push(argument.into());
+}
+
+pub fn execute(paths: &ProjectPaths, args: RunArgs) -> Result<()> {
+    build_rust(paths, args.build)?;
 
     let godot_exe = godot::resolve_godot_executable(&args.godot_exe)?;
     godot::normalize_extension_list(&paths.godot_dir)?;
@@ -114,5 +128,13 @@ mod tests {
             godot_launch_args(Path::new("godot"), &args),
             vec!["--headless", "--path", "godot", "--editor", "--quit"]
         );
+    }
+
+    #[test]
+    fn push_user_arg_inserts_separator_once() {
+        let mut args = vec!["--headless".to_owned()];
+        push_user_arg(&mut args, "--dev-mode");
+        push_user_arg(&mut args, "--play");
+        assert_eq!(args, ["--headless", "--", "--dev-mode", "--play"]);
     }
 }

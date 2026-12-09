@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 use tempfile::TempDir;
 
@@ -30,6 +30,17 @@ impl IsolatedProject {
         layout: &Layout,
         extra_files: &[ProjectFile<'_>],
     ) -> Result<Self> {
+        Self::new_with_excludes(source, layout, extra_files, &[])
+    }
+
+    /// Copy the Godot project into a temporary directory, always excluding `.godot`
+    /// plus any caller-provided directory/file names at every depth.
+    pub fn new_with_excludes(
+        source: &ProjectPaths,
+        layout: &Layout,
+        extra_files: &[ProjectFile<'_>],
+        extra_excludes: &[&str],
+    ) -> Result<Self> {
         for subdir in [
             &layout.godot_subdir,
             &layout.rust_subdir,
@@ -39,7 +50,10 @@ impl IsolatedProject {
         }
         let directory = TempDir::new().context("create isolated Godot project")?;
         let paths = ProjectPaths::from_root_unchecked(directory.path().to_path_buf(), layout);
-        copy_tree(&source.godot_dir, &paths.godot_dir, &[".godot"])?;
+        let mut excluded = Vec::with_capacity(1 + extra_excludes.len());
+        excluded.push(".godot");
+        excluded.extend_from_slice(extra_excludes);
+        copy_tree(&source.godot_dir, &paths.godot_dir, &excluded)?;
         for file in extra_files {
             check_relative(file.destination)?;
             let destination = paths.root.join(file.destination);
@@ -62,6 +76,87 @@ impl IsolatedProject {
     pub fn root(&self) -> &Path {
         self.directory.path()
     }
+}
+
+/// Platform-specific dynamic library filename for a Rust `cdylib` target.
+pub fn cdylib_file_name(lib_name: &str) -> String {
+    cdylib_file_name_for(lib_name, std::env::consts::OS)
+}
+
+fn cdylib_file_name_for(lib_name: &str, target_os: &str) -> String {
+    match target_os {
+        "windows" => format!("{lib_name}.dll"),
+        "macos" => format!("lib{lib_name}.dylib"),
+        _ => format!("lib{lib_name}.so"),
+    }
+}
+
+/// Locate the built debug GDExtension dynamic library under `paths.rust_dir`.
+pub fn debug_cdylib_path(paths: &ProjectPaths, lib_name: &str) -> Result<PathBuf> {
+    let source = paths
+        .rust_dir
+        .join("target/debug")
+        .join(cdylib_file_name(lib_name));
+    ensure!(
+        source.is_file(),
+        "debug GDExtension is missing at {}; build {} first",
+        source.display(),
+        paths.rust_dir.join("Cargo.toml").display()
+    );
+    Ok(source)
+}
+
+/// Build the Rust GDExtension crate into an isolated `--target-dir` (avoiding DLL
+/// locking against a running Godot instance on Windows) and return the built library path.
+#[cfg(feature = "process")]
+pub fn build_isolated_cdylib(
+    paths: &ProjectPaths,
+    target_dir: &Path,
+    lib_name: &str,
+    release: bool,
+) -> Result<PathBuf> {
+    let cargo = crate::process::cargo_program();
+    let mut command = std::process::Command::new(cargo.path());
+    command
+        .current_dir(&paths.rust_dir)
+        .args(["build", "--locked", "--lib"]);
+    if release {
+        command.arg("--release");
+    }
+    let output = command
+        .arg("--target-dir")
+        .arg(target_dir)
+        .output()
+        .context("build isolated GDExtension")?;
+    crate::process::ensure_success(&output, "isolated GDExtension build")?;
+    let profile = if release { "release" } else { "debug" };
+    let built = target_dir.join(profile).join(cdylib_file_name(lib_name));
+    ensure!(
+        built.is_file(),
+        "built GDExtension library not found at {}",
+        built.display()
+    );
+    Ok(built)
+}
+
+/// Copy Godot's `.godot` import cache (excluding `.godot/editor`) into `destination_godot`
+/// when `source_godot` has a populated `.godot/imported` directory along with
+/// `global_script_class_cache.cfg` and `uid_cache.bin`. Returns `Ok(false)` if incomplete.
+pub fn copy_import_cache(source_godot: &Path, destination_godot: &Path) -> Result<bool> {
+    let cache = source_godot.join(".godot");
+    let imported = cache.join("imported");
+    let has_imported = imported.is_dir()
+        && fs::read_dir(&imported)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+    if !has_imported
+        || !cache.join("global_script_class_cache.cfg").is_file()
+        || !cache.join("uid_cache.bin").is_file()
+    {
+        return Ok(false);
+    }
+    copy_tree(&cache, &destination_godot.join(".godot"), &["editor"])?;
+    Ok(true)
 }
 
 fn check_relative(path: &Path) -> Result<()> {
@@ -244,6 +339,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn isolated_project_supports_extra_excludes() {
+        let source = TempDir::new().unwrap();
+        let layout = Layout::default();
+        let paths = ProjectPaths::from_root_unchecked(source.path().into(), &layout);
+        fs::create_dir_all(paths.godot_dir.join(".godot")).unwrap();
+        fs::create_dir_all(paths.godot_dir.join("addons/heavy-tool")).unwrap();
+        fs::write(paths.godot_dir.join("project.godot"), "source").unwrap();
+        fs::write(paths.godot_dir.join(".godot/cache"), "cache").unwrap();
+        fs::write(paths.godot_dir.join("addons/heavy-tool/bin"), "big").unwrap();
+
+        let scratch =
+            IsolatedProject::new_with_excludes(&paths, &layout, &[], &["heavy-tool"]).unwrap();
+        assert!(scratch.paths.godot_dir.join("project.godot").is_file());
+        assert!(!scratch.paths.godot_dir.join(".godot").exists());
+        assert!(!scratch.paths.godot_dir.join("addons/heavy-tool").exists());
+    }
+
+    #[test]
+    fn cdylib_file_names_match_target_os() {
+        assert_eq!(cdylib_file_name_for("game", "windows"), "game.dll");
+        assert_eq!(cdylib_file_name_for("game", "macos"), "libgame.dylib");
+        assert_eq!(cdylib_file_name_for("game", "linux"), "libgame.so");
+    }
+
+    #[test]
+    fn copy_import_cache_requires_complete_cache_and_skips_editor_state() {
+        let source = TempDir::new().unwrap();
+        let destination = TempDir::new().unwrap();
+        assert!(!copy_import_cache(source.path(), destination.path()).unwrap());
+
+        let cache = source.path().join(".godot");
+        fs::create_dir_all(cache.join("imported")).unwrap();
+        fs::create_dir_all(cache.join("editor")).unwrap();
+        fs::write(cache.join("imported/tile.ctex"), "tex").unwrap();
+        fs::write(cache.join("editor/layout.cfg"), "ui").unwrap();
+        // Still missing class/UID caches.
+        assert!(!copy_import_cache(source.path(), destination.path()).unwrap());
+
+        fs::write(cache.join("global_script_class_cache.cfg"), "classes").unwrap();
+        fs::write(cache.join("uid_cache.bin"), "uids").unwrap();
+        assert!(copy_import_cache(source.path(), destination.path()).unwrap());
+        assert!(
+            destination
+                .path()
+                .join(".godot/imported/tile.ctex")
+                .is_file()
+        );
+        assert!(destination.path().join(".godot/uid_cache.bin").is_file());
+        assert!(!destination.path().join(".godot/editor").exists());
     }
 
     #[test]

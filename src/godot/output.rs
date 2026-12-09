@@ -50,6 +50,23 @@ impl OutputPolicy<'_> {
         }
         Ok(())
     }
+
+    /// Validate captured text output without a process exit status (for example,
+    /// a response chunk from a persistent Godot worker). When `success_marker`
+    /// is set, it must appear as a complete line.
+    pub fn ensure_text_success(&self, output: &str, label: &str) -> Result<()> {
+        ensure!(
+            !self.contains_error(output),
+            "{label} reported a Godot error\noutput:\n{output}"
+        );
+        if let Some(expected) = self.success_marker {
+            ensure!(
+                output.lines().any(|line| line == expected),
+                "{label} did not emit success marker {expected:?}\noutput:\n{output}"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn is_known_shutdown_leak(line: &str) -> bool {
@@ -134,5 +151,33 @@ mod tests {
             assert!(policy.contains_error(error));
         }
         assert!(!OutputPolicy::default().contains_error("FIXTURE_ERROR: failure"));
+    }
+
+    #[test]
+    fn text_validation_requires_exact_marker_line_and_rejects_errors() {
+        let policy = OutputPolicy {
+            success_marker: Some("CONTENT_VALID"),
+            ..Default::default()
+        };
+        assert!(
+            policy
+                .ensure_text_success("CONTENT_VALID\r\n", "worker")
+                .is_ok()
+        );
+        assert!(
+            policy
+                .ensure_text_success("CONTENT_VALID\n  SCRIPT ERROR: invalid room\n", "worker")
+                .is_err()
+        );
+        assert!(
+            policy
+                .ensure_text_success("CONTENT_VALID\nERROR: failed to load\n", "worker")
+                .is_err()
+        );
+        assert!(
+            policy
+                .ensure_text_success("NOT_CONTENT_VALID\n", "worker")
+                .is_err()
+        );
     }
 }
